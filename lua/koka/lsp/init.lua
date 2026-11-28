@@ -62,6 +62,18 @@ No project root found.
       end
     end
 
+    -- The Koka language server advertises semantic tokens but has no handler
+    -- for textDocument/semanticTokens/full, so every request fails with
+    -- -32601 and the server pops up an error message. Drop the capability so
+    -- Neovim never sends the request (highlighting comes from tree-sitter).
+    local user_on_init = lsp_start_config.on_init
+    lsp_start_config.on_init = function(client, init_result)
+      client.server_capabilities.semanticTokensProvider = nil
+      if type(user_on_init) == 'function' then
+        return user_on_init(client, init_result)
+      end
+    end
+
     -- Start new LSP client
     local client_id = vim.lsp.start(lsp_start_config, { bufnr = bufnr })
     if not client_id then

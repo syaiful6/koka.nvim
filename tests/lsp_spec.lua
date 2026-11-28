@@ -131,6 +131,52 @@ describe('koka.lsp', function()
       assert.is_string(started_config.root_dir)
     end)
 
+    it('should drop semantic tokens capability and call user on_init', function()
+      ---@type koka.lsp.StartConfig|nil
+      local started_config = nil
+      vim.lsp.start = function(config, _)
+        started_config = config
+        return 1
+      end
+
+      vim.lsp.get_clients = function(_)
+        return {}
+      end
+
+      package.loaded['koka.project'] = {
+        get_resolved_config = function(_, callback)
+          callback {
+            target = 'c',
+            cwd = helpers.get_project_path('with-config'),
+          }
+        end,
+      }
+
+      local user_on_init_called = false
+      vim.lsp.config.koka = {
+        on_init = function(_, _)
+          user_on_init_called = true
+        end,
+      }
+
+      lsp.start(0)
+
+      assert(started_config ~= nil)
+      assert.is_function(started_config.on_init)
+
+      local client = {
+        server_capabilities = {
+          semanticTokensProvider = { full = true },
+          hoverProvider = true,
+        },
+      }
+      started_config.on_init(client, {})
+
+      assert.is_nil(client.server_capabilities.semanticTokensProvider)
+      assert.is_true(client.server_capabilities.hoverProvider)
+      assert.is_true(user_on_init_called)
+    end)
+
     it('should call on_attach if configured', function()
       local on_attach_called = false
       local on_attach_client_id = nil
