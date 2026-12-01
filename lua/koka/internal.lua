@@ -7,7 +7,12 @@ local M = {}
 local function start_or_attach()
   local Types = require('koka.types.internal')
   if Types.evaluate(KokaConfig.lsp.auto_attach) then
-    require('koka.lsp').start()
+    local ok, lsp = pcall(require, 'koka.lsp')
+    if ok then
+      lsp.start()
+    else
+      vim.notify('Koka LSP failed to load: ' .. tostring(lsp), vim.log.levels.ERROR)
+    end
   end
 end
 
@@ -24,6 +29,7 @@ local function init()
   -- Setup other commands
   require('koka.commands.codelens').setup()
   require('koka.commands').setup()
+  require('koka.commands.inlay').setup()
 end
 
 M.ftplugin = function()
