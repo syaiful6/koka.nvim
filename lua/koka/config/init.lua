@@ -24,14 +24,12 @@
 local M = {}
 
 ---@type koka.Opts | fun():koka.Opts | nil
-vim.g.kokanvim = vim.g.kokanvim
+vim.g.koka = vim.g.koka
 
 ---@class koka.Opts
 ---
 ---@field lsp? koka.lsp.ClientOpts
----The buffer from which the executor was invoked
----@field bufnr? integer
----@field env? table<string, string>
+---@field inlay? koka.inlay.Config
 
 ---@class koka.lsp.ClientOpts
 ---
