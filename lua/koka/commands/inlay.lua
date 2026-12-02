@@ -18,7 +18,7 @@ local state = {}
 local function ensure_state(bufnr)
   local s = state[bufnr]
   if not s then
-    s = { gen = 0, cache = {} }
+    s = { gen = 0, cache = {}, tick = 0 }
     state[bufnr] = s
   end
   return s
@@ -47,34 +47,25 @@ function M.render_one(bufnr, call, text)
   })
 end
 
----Run one call and draw its hint. Skip when the result is already cached.
+---Draw one hint that shows the effect row. No run.
 ---@param bufnr number
----@param s table The buffer state
----@param call table The call
----@param proj koka.project.Config The project config
----@param lines string[] The buffer lines
----@param path string The buffer path
----@param gen number The current generation token
-local function eval_and_render(bufnr, s, call, proj, lines, path, gen)
-  local cached = s.cache[call.key]
-  if cached then
-    M.render_one(bufnr, call, cached)
+---@param call table A call from find_total_calls
+---@param effect string The effect row
+function M.render_effect(bufnr, call, effect)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
     return
   end
-  debugger.eval_total(proj, path, lines, call.func_name, call.args_text, function(text)
-    if gen ~= s.gen then
-      return
-    end
-    if text then
-      s.cache[call.key] = text
-      M.render_one(bufnr, call, text)
-    end
-  end, 3000)
+  pcall(vim.api.nvim_buf_set_extmark, bufnr, ns, call.line, call.col, {
+    virt_text = { { ' : ' .. effect, 'KokaInlayHint' } },
+    virt_text_pos = 'eol',
+  })
 end
 
----Find literal calls and show a hint for each result.
+---Find static calls and show a hint for each result.
+---Manual runs report progress. Automatic runs stay quiet.
 ---@param bufnr? number
-function M.refresh(bufnr)
+---@param manual? boolean
+function M.refresh(bufnr, manual)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   if not config.inlay.enabled then
     return
@@ -94,14 +85,94 @@ function M.refresh(bufnr)
   local calls = treesitter.find_total_calls(bufnr)
   local max = config.inlay.max_results
 
-  local shown = 0
-  for _, call in ipairs(calls) do
-    if shown >= max then
-      break
+  local function is_total_call(call, effects)
+    if call.expr then
+      return true
     end
-    shown = shown + 1
-    eval_and_render(bufnr, s, call, proj, lines, path, gen)
+    -- Unknown functions may be imported total functions. Run them.
+    return not (effects and effects[call.func_name])
   end
+
+  local function run_total(_total, effects)
+    local to_eval = {}
+    local shown = 0
+    for _, call in ipairs(calls) do
+      if shown >= max then
+        break
+      end
+      shown = shown + 1
+      local cached = s.cache[call.key]
+      if cached then
+        M.render_one(bufnr, call, cached)
+      elseif is_total_call(call, effects) then
+        to_eval[#to_eval + 1] = call
+      elseif effects and effects[call.func_name] then
+        M.render_effect(bufnr, call, effects[call.func_name])
+      end
+    end
+
+    local pending = #to_eval
+    if manual then
+      if pending == 0 then
+        vim.notify('koka.nvim: inlay hints up to date', vim.log.levels.INFO)
+      else
+        vim.notify(string.format('koka.nvim: evaluating %d call(s)...', pending), vim.log.levels.INFO)
+      end
+    end
+    if pending == 0 then
+      return
+    end
+
+    debugger.eval_calls(proj, path, lines, to_eval, function(results, _total2, _effects2, err)
+      if gen == s.gen and results then
+        for _, call in ipairs(to_eval) do
+          local text = results[call.key]
+          if text then
+            s.cache[call.key] = text
+            M.render_one(bufnr, call, text)
+          end
+        end
+      end
+      if err and manual then
+        vim.notify('koka.nvim: ' .. err, vim.log.levels.ERROR)
+      end
+      if manual then
+        vim.notify('koka.nvim: inlay hints updated', vim.log.levels.INFO)
+      end
+    end, 20000)
+  end
+
+  if s.sigs then
+    run_total(s.sigs.total, s.sigs.effects)
+    return
+  end
+
+  -- Phase 1: get signatures. The wrapper has no calls, so nothing runs.
+  debugger.eval_calls(proj, path, lines, {}, function(_results, total, effects, err)
+    if gen ~= s.gen then
+      return
+    end
+    if err then
+      if manual then
+        vim.notify('koka.nvim: ' .. err, vim.log.levels.ERROR)
+      end
+      return
+    end
+    s.sigs = { total = total, effects = effects }
+    run_total(total, effects)
+  end, 20000)
+end
+
+---Clear the cache for a buffer and refresh it with progress.
+---@param bufnr? number
+function M.invalidate(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local s = state[bufnr]
+  if s then
+    s.cache = {}
+    s.sigs = nil
+  end
+  M.refresh(bufnr, true)
 end
 
 ---Schedule a debounced refresh for a buffer.
@@ -137,9 +208,21 @@ function M.toggle()
   config.inlay.enabled = not config.inlay.enabled
   local bufnr = vim.api.nvim_get_current_buf()
   if config.inlay.enabled then
-    M.refresh(bufnr)
+    M.refresh(bufnr, true)
     vim.notify('koka.nvim: inlay hints enabled', vim.log.levels.INFO)
   else
+    -- Bump the generation and stop the timer. An in-flight callback is dropped.
+    local s = state[bufnr]
+    if s then
+      s.gen = s.gen + 1
+      if s.timer then
+        pcall(function()
+          s.timer:stop()
+          s.timer:close()
+        end)
+        s.timer = nil
+      end
+    end
     M.clear(bufnr)
     vim.notify('koka.nvim: inlay hints disabled', vim.log.levels.INFO)
   end
@@ -151,7 +234,7 @@ function M.setup()
 
   local group = vim.api.nvim_create_augroup('koka_inlay', { clear = true })
 
-  vim.api.nvim_create_autocmd({ 'LspAttach', 'BufWritePost', 'InsertLeave', 'CursorHold' }, {
+  vim.api.nvim_create_autocmd('LspAttach', {
     group = group,
     pattern = '*.kk',
     callback = function(args)

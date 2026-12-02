@@ -4,6 +4,7 @@
 ---@brief ]]
 
 local M = {}
+local koka_cmd = require('koka.koka_cmd')
 
 ---@class koka.commands.Subcommand
 ---
@@ -55,30 +56,10 @@ function M.build_file(file_path)
   local project = require('koka.project')
 
   project.get_resolved_config(file_path, function(config)
-    local cmd = { 'koka' }
-
-    -- Add target
-    if config.target and config.target ~= 'c' then
-      table.insert(cmd, '--target=' .. config.target)
-    end
-
-    -- Add include directories
-    if config.include_dirs then
-      for _, include_dir in ipairs(config.include_dirs) do
-        table.insert(cmd, '--include=' .. include_dir)
-      end
-    end
-
-    -- Add compiler arguments
-    if config.compiler_args then
-      for _, arg in ipairs(config.compiler_args) do
-        table.insert(cmd, arg)
-      end
-    end
-
-    -- Add compile flag
-    table.insert(cmd, '-c')
-    table.insert(cmd, file_path)
+    local cmd = koka_cmd.build(config, {
+      mode = '-c',
+      file = file_path,
+    })
 
     -- Change to project directory
     local cwd = config.cwd or vim.fs.dirname(file_path)
@@ -139,7 +120,7 @@ function M.show_help()
     '  :Koka test [name]      Run test function',
     '  :Koka config           Show project configuration',
     '  :Koka refresh_codelens Refresh code lenses',
-    '  :Koka inlay            Toggle inlay hints for total functions',
+    '  :Koka inlay [invalidate] Toggle hints or clear the cache',
     '  :Koka goto <file>      Open a .kk file by name',
     '  :Koka help             Show this help',
     '  :Koka lsp start        Start LSP server',
@@ -343,9 +324,15 @@ local command_tbl = {
     end,
   },
   inlay = {
-    impl = function()
-      require('koka.commands.inlay').toggle()
+    impl = function(args)
+      local inlay = require('koka.commands.inlay')
+      if args[1] == 'invalidate' then
+        inlay.invalidate()
+      else
+        inlay.toggle()
+      end
     end,
+    complete = { 'toggle', 'invalidate' },
   },
   help = {
     impl = function()

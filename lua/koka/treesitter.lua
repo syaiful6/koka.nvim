@@ -221,13 +221,17 @@ function M.is_literal_arg(text)
   if s == '' then
     return false
   end
-  -- String literal.
+  -- String literal. A single string has no quote in the middle.
   if s:sub(1, 1) == '"' and s:sub(-1) == '"' and #s >= 2 then
-    return true
+    if not s:sub(2, -2):find('"') then
+      return true
+    end
   end
-  -- Char literal.
+  -- Char literal. A single char has no quote in the middle.
   if s:sub(1, 1) == "'" and s:sub(-1) == "'" and #s >= 2 then
-    return true
+    if not s:sub(2, -2):find("'") then
+      return true
+    end
   end
   -- Hex integer.
   if s:match('^%-?0[xX]%x+') then
@@ -240,28 +244,129 @@ function M.is_literal_arg(text)
   return false
 end
 
----Try to read one opexpr/ntlexpr node as a simple call with literal arguments.
+---Forward declarations for static-argument analysis.
+local is_static, is_static_call
+
+---Check if a node is static: a literal, or a call whose arguments are static.
+---@param node TSNode
+---@param bufnr number
+---@return boolean
+is_static = function(node, bufnr)
+  local t = node:type()
+  if t == 'int' or t == 'float' or t == 'char' or t == 'string' then
+    return true
+  end
+  if t == 'opexpr' or t == 'ntlexpr' then
+    local text = vim.treesitter.get_node_text(node, bufnr)
+    if text:sub(-1) == ')' then
+      return is_static_call(node, bufnr)
+    end
+    -- Operator expression: every atom operand must be static.
+    local has_op = false
+    for i = 0, node:named_child_count() - 1 do
+      local ct = node:named_child(i):type()
+      if ct == 'op' or ct == 'idop' or ct == 'qidop' then
+        has_op = true
+      end
+    end
+    if has_op then
+      for i = 0, node:named_child_count() - 1 do
+        local c = node:named_child(i)
+        if c:type() == 'atom' and not is_static(c, bufnr) then
+          return false
+        end
+      end
+      return true
+    end
+  end
+  -- Parentheses, tuples, and lists: every part must be static.
+  if t == 'aexprs' or t == 'cexprs' then
+    for i = 0, node:named_child_count() - 1 do
+      if not is_static(node:named_child(i), bufnr) then
+        return false
+      end
+    end
+    return true
+  end
+  if node:named_child_count() == 1 then
+    return is_static(node:named_child(0), bufnr)
+  end
+  return false
+end
+
+---Check if a node is a call whose arguments are all static.
+---@param node TSNode
+---@param bufnr number
+---@return boolean
+is_static_call = function(node, bufnr)
+  if vim.treesitter.get_node_text(node, bufnr):sub(-1) ~= ')' then
+    return false
+  end
+  local atom, args
+  for i = 0, node:named_child_count() - 1 do
+    local c = node:named_child(i)
+    local ct = c:type()
+    if ct == 'atom' then
+      if atom then
+        return false
+      end
+      atom = c
+    elseif ct == 'arguments' then
+      if args then
+        return false
+      end
+      args = c
+    else
+      return false
+    end
+  end
+  if not atom then
+    return false
+  end
+  local name_node = atom:named_child(0)
+  if not name_node or name_node:type() ~= 'name' then
+    return false
+  end
+  if args then
+    for i = 0, args:named_child_count() - 1 do
+      if not is_static(args:named_child(i), bufnr) then
+        return false
+      end
+    end
+  end
+  return true
+end
+
+---Try to read one opexpr/ntlexpr node as a call with static arguments.
+---A call has an atom name and an optional arguments list, and ends with ')'.
+---A zero-argument call has only the atom.
 ---@param node TSNode The candidate node
 ---@param bufnr number The buffer
 ---@return table? call {line, col, func_name, args_text, key}, or nil
 function M._try_call(node, bufnr)
-  -- A simple call has exactly two named children: the atom and the arguments.
-  if node:named_child_count() ~= 2 then
+  local count = node:named_child_count()
+  if count ~= 1 and count ~= 2 then
     return nil
   end
+
   local atom = node:named_child(0)
-  local call_args = node:named_child(1)
-  if atom:type() ~= 'atom' or call_args:type() ~= 'arguments' then
+  if atom:type() ~= 'atom' then
     return nil
+  end
+
+  local call_args
+  if count == 2 then
+    call_args = node:named_child(1)
+    if call_args:type() ~= 'arguments' then
+      return nil
+    end
   end
 
   -- A call ends with ')'. An index ends with ']'. Reject the index.
-  local node_text = vim.treesitter.get_node_text(node, bufnr)
-  if node_text:sub(-1) ~= ')' then
+  if vim.treesitter.get_node_text(node, bufnr):sub(-1) ~= ')' then
     return nil
   end
 
-  -- The atom must be a plain name, not a literal or constructor.
   local name_node = atom:named_child(0)
   if not name_node or name_node:type() ~= 'name' then
     return nil
@@ -275,24 +380,21 @@ function M._try_call(node, bufnr)
     return nil
   end
 
-  -- Every argument must be a literal.
-  local arg_texts = {}
-  for i = 0, call_args:named_child_count() - 1 do
-    local arg = call_args:named_child(i)
-    if arg:type() ~= 'argument' then
-      return nil
-    end
-    local txt = vim.treesitter.get_node_text(arg, bufnr)
-    if not M.is_literal_arg(txt) then
-      return nil
-    end
-    arg_texts[#arg_texts + 1] = txt
-  end
-  if #arg_texts == 0 then
+  -- Skip effectful output builtins. Evaluate the inner total call instead.
+  if func_name == 'println' or func_name == 'print' then
     return nil
   end
 
-  local args_text = table.concat(arg_texts, ', ')
+  local args_text = ''
+  if call_args then
+    for i = 0, call_args:named_child_count() - 1 do
+      if not is_static(call_args:named_child(i), bufnr) then
+        return nil
+      end
+    end
+    args_text = vim.treesitter.get_node_text(call_args, bufnr)
+  end
+
   local row, col = node:end_()
   return {
     line = row,
@@ -300,6 +402,107 @@ function M._try_call(node, bufnr)
     func_name = func_name,
     args_text = args_text,
     key = func_name .. '(' .. args_text .. ')',
+  }
+end
+
+---Try to read a val/var binding as a static expression hint.
+---@param node TSNode The decl node
+---@param bufnr number The buffer
+---@return table? call {line, col, func_name, args_text, expr, key}, or nil
+function M._try_val(node, bufnr)
+  local pattern, expr
+  for i = 0, node:named_child_count() - 1 do
+    local c = node:named_child(i)
+    local ct = c:type()
+    if ct == 'pattern' then
+      pattern = c
+    elseif ct == 'expr' or ct == 'basicexpr' then
+      expr = c
+    end
+  end
+  if not pattern or not expr then
+    return nil
+  end
+  if not is_static(expr, bufnr) then
+    return nil
+  end
+  -- If the expr is a call, let the call handler take it.
+  local inner = expr
+  while inner and inner:named_child_count() == 1 and inner:type() ~= 'opexpr' and inner:type() ~= 'ntlexpr' do
+    inner = inner:named_child(0)
+  end
+  if inner and (inner:type() == 'opexpr' or inner:type() == 'ntlexpr') then
+    if M._try_call(inner, bufnr) then
+      return nil
+    end
+  end
+  local text = vim.treesitter.get_node_text(expr, bufnr)
+  -- Skip a single literal. It is trivial.
+  if M.is_literal_arg(text) then
+    return nil
+  end
+  local name = vim.treesitter.get_node_text(pattern, bufnr)
+  local row, col = expr:end_()
+  return {
+    line = row,
+    col = col,
+    func_name = name,
+    args_text = '',
+    expr = text,
+    key = 'val:' .. name .. '=' .. text,
+  }
+end
+
+---Try to read a UCFM dot chain as a static expression hint.
+---A chain is an atom, then dot names or dot-call arguments only.
+---@param node TSNode The candidate node
+---@param bufnr number The buffer
+---@return table? call {line, col, func_name, args_text, expr, key}, or nil
+function M._try_ucfm(node, bufnr)
+  local count = node:named_child_count()
+  if count < 2 then
+    return nil
+  end
+
+  local atom = node:named_child(0)
+  if atom:type() ~= 'atom' then
+    return nil
+  end
+
+  local text = vim.treesitter.get_node_text(node, bufnr)
+  -- A UCFM chain has a dot. A plain call has no dot.
+  if not text:find('%.') then
+    return nil
+  end
+
+  -- Every child after the atom must be a name (dot) or arguments (dotcall).
+  for i = 1, count - 1 do
+    local c = node:named_child(i)
+    local ct = c:type()
+    if ct ~= 'name' and ct ~= 'arguments' then
+      return nil
+    end
+    if ct == 'arguments' then
+      for j = 0, c:named_child_count() - 1 do
+        if not is_static(c:named_child(j), bufnr) then
+          return nil
+        end
+      end
+    end
+  end
+
+  if not is_static(atom, bufnr) then
+    return nil
+  end
+
+  local row, col = node:end_()
+  return {
+    line = row,
+    col = col,
+    func_name = 'ucfm',
+    args_text = '',
+    expr = text,
+    key = 'ucfm:' .. text,
   }
 end
 
@@ -311,19 +514,24 @@ function M._find_total_calls_fallback(bufnr)
   local results = {}
   for idx, line in ipairs(lines) do
     for fname, args in line:gmatch('([%w_]+)%(([^%(%)]*)%)') do
+      local ok = true
       local parts = {}
-      local all_lit = args ~= ''
-      for part in (args .. ','):gmatch('(.-),') do
-        part = part:gsub('^%s+', ''):gsub('%s+$', '')
-        if part ~= '' then
-          if not M.is_literal_arg(part) then
-            all_lit = false
-            break
+      if args ~= '' then
+        for part in (args .. ','):gmatch('(.-),') do
+          part = part:gsub('^%s+', ''):gsub('%s+$', '')
+          if part ~= '' then
+            if not M.is_literal_arg(part) then
+              ok = false
+              break
+            end
+            parts[#parts + 1] = part
           end
-          parts[#parts + 1] = part
+        end
+        if #parts == 0 then
+          ok = false
         end
       end
-      if all_lit and #parts > 0 then
+      if ok then
         local args_text = table.concat(parts, ', ')
         results[#results + 1] = {
           line = idx - 1,
@@ -362,10 +570,23 @@ function M.find_total_calls(bufnr)
 
   local function visit(node)
     local t = node:type()
+    if t == 'decl' then
+      local r = M._try_val(node, bufnr)
+      if r then
+        results[#results + 1] = r
+        return
+      end
+    end
     if t == 'opexpr' or t == 'ntlexpr' then
       local r = M._try_call(node, bufnr)
       if r then
         results[#results + 1] = r
+        return
+      end
+      local u = M._try_ucfm(node, bufnr)
+      if u then
+        results[#results + 1] = u
+        return
       end
     end
     for i = 0, node:named_child_count() - 1 do
