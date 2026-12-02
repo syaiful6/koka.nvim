@@ -14,13 +14,14 @@ local M = {}
 ---@param col number Zero-based column
 ---@param text string The virtual text
 ---@param hl string The highlight group
-function M.virt_text(bufnr, ns, line, col, text, hl)
+---@param pos? string `virt_text_pos`: 'inline' (default) or 'eol'
+function M.virt_text(bufnr, ns, line, col, text, hl, pos)
   if not vim.api.nvim_buf_is_valid(bufnr) then
     return
   end
   vim.api.nvim_buf_set_extmark(bufnr, ns, line, col, {
     virt_text = { { text, hl } },
-    virt_text_pos = 'inline',
+    virt_text_pos = pos or 'inline',
     hl_mode = 'combine',
     strict = false,
   })

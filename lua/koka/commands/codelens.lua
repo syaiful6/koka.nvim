@@ -130,19 +130,20 @@ function M.setup()
 
   local group = vim.api.nvim_create_augroup('koka_codelens', { clear = true })
 
-  -- Auto-refresh code lenses for Koka files
-  vim.api.nvim_create_autocmd({ 'LspAttach', 'BufEnter', 'BufWritePost', 'InsertLeave', 'CursorHold' }, {
+  -- The Koka language server does not provide textDocument/codeLens, so the
+  -- plugin always draws its own lenses. Server lenses are enabled only when a
+  -- client actually advertises codeLensProvider.
+  vim.api.nvim_create_autocmd({ 'BufEnter', 'LspAttach', 'BufWritePost', 'InsertLeave' }, {
     group = group,
     pattern = '*.kk',
     callback = function(args)
       local bufnr = args.buf
-      if lsp_helpers.has_client(bufnr) then
-        -- Clear fallback virtual text lenses when LSP is active
-        vim.api.nvim_buf_clear_namespace(bufnr, ns_id, 0, -1)
-        vim.lsp.codelens.enable(true, { bufnr = bufnr })
-      else
-        -- Provide our own code lens display if no LSP
-        M.display_custom_codelenses(bufnr)
+      M.display_custom_codelenses(bufnr)
+      for _, client in ipairs(lsp_helpers.get_active_lsp_clients(bufnr)) do
+        if client.server_capabilities.codeLensProvider then
+          vim.lsp.codelens.enable(true, { bufnr = bufnr })
+          break
+        end
       end
     end,
   })
@@ -156,7 +157,7 @@ function M.display_custom_codelenses(bufnr)
   local runnables = treesitter.find_runnables(bufnr)
   for _, runnable in ipairs(runnables) do
     local text = lens_text(runnable)
-    koka_ui.virt_text(bufnr, ns_id, runnable.line, runnable.col, text, 'Comment')
+    koka_ui.virt_text(bufnr, ns_id, runnable.line, runnable.col, text, 'Comment', 'eol')
   end
 end
 
