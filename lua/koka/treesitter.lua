@@ -4,6 +4,7 @@
 ---@brief ]]
 
 local koka_ui = require('koka.ui')
+local ident = require('koka.ident')
 
 local M = {}
 
@@ -117,14 +118,6 @@ function M.find_runnables(bufnr)
   end
 
   if #runnables > 0 then
-    -- When a module is declared, only `pub` functions are runnable.
-    if M._has_module_declaration(bufnr) then
-      local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-      runnables = vim.tbl_filter(function(r)
-        local text = lines[r.line + 1] or ''
-        return text:match('^%s*pub%s+fun') ~= nil
-      end, runnables)
-    end
     return runnables
   end
 
@@ -137,15 +130,11 @@ end
 ---@return table[] runnables
 function M._find_runnables_fallback(bufnr)
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local has_module = M._has_module_declaration(bufnr)
   local runnables = {}
 
   for line_nr, line in ipairs(lines) do
-    local pub_match = has_module and line:match('^%s*pub%s+fun%s+([%w%-]+)%s*%(')
-      or line:match('^%s*pub%s+fun%s+([%w%-]+)%s*%(')
-    local fun_match = not has_module and line:match('^%s*fun%s+([%w%-]+)%s*%(')
-
-    local func_name = pub_match or fun_match
+    local func_name = line:match('^%s*pub%s+fun%s+' .. ident.PLAIN_CAPTURE .. '%s*%(')
+      or line:match('^%s*fun%s+' .. ident.PLAIN_CAPTURE .. '%s*%(')
     if func_name then
       local func_type = nil
       if func_name == 'main' then
@@ -169,19 +158,6 @@ function M._find_runnables_fallback(bufnr)
   end
 
   return runnables
-end
-
----Check if buffer has module declaration
----@param bufnr number
----@return boolean
-function M._has_module_declaration(bufnr)
-  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  for _, line in ipairs(lines) do
-    if line:match('^%s*module%s+[%w%-]+') then
-      return true
-    end
-  end
-  return false
 end
 
 ---Check whether an argument source text is a single literal value.
@@ -528,7 +504,7 @@ function M._find_total_calls_fallback(bufnr)
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local results = {}
   for idx, line in ipairs(lines) do
-    for fname, args in line:gmatch('([%w_]+)%(([^%(%)]*)%)') do
+    for fname, args in line:gmatch(ident.PLAIN_CAPTURE .. '%(([^%(%)]*)%)') do
       local ok = true
       local parts = {}
       if args ~= '' then
@@ -611,6 +587,218 @@ function M.find_total_calls(bufnr)
 
   pcall(visit, root)
   return results
+end
+
+---Find the function declaration containing a 0-indexed line.
+---Returns the innermost enclosing `fun` and its name.
+---@param bufnr number
+---@param line number 0-indexed line
+---@return table|nil {name=string, row=number}
+function M.find_function_at(bufnr, line)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+
+  local has_parser, parser = pcall(vim.treesitter.get_parser, bufnr, 'koka')
+  if not has_parser or not parser then
+    return nil
+  end
+
+  local tree = parser:parse()[1]
+  if not tree then
+    return nil
+  end
+
+  local ok, query = pcall(
+    vim.treesitter.query.parse,
+    'koka',
+    [[
+    (puredecl
+      (qidentifier) @func.name
+    )
+  ]]
+  )
+  if not ok then
+    return nil
+  end
+
+  local best = nil
+  for id, node in query:iter_captures(tree:root(), bufnr, 0, -1) do
+    if query.captures[id] == 'func.name' then
+      local parent = node:parent()
+      if parent then
+        local srow, _, erow = parent:range()
+        if line >= srow and line <= erow then
+          if not best or srow > best.row then
+            best = {
+              name = vim.treesitter.get_node_text(node, bufnr),
+              row = srow,
+              erow = erow,
+            }
+          end
+        end
+      end
+    end
+  end
+
+  return best
+end
+
+---Read a call node's head name and argument count.
+---Mirrors _try_call's name rules but does not require static arguments.
+---@param node TSNode An opexpr or ntlexpr node
+---@param bufnr number
+---@return table? call {name=string, nargs=number, row=number, col=number}
+function M._call_name_arity(node, bufnr)
+  local count = node:named_child_count()
+  local func_name, nargs
+
+  if count == 3 then
+    -- UCFM: `recv.method(args)` == `method(recv, args)`.
+    local recv = node:named_child(0)
+    local name_node = node:named_child(1)
+    local call_args = node:named_child(2)
+    if recv:type() ~= 'atom' or name_node:type() ~= 'name' or call_args:type() ~= 'arguments' then
+      return nil
+    end
+    local qid = name_node:named_child(0)
+    if not qid or qid:type() ~= 'qidentifier' then
+      return nil
+    end
+    func_name = vim.treesitter.get_node_text(qid, bufnr)
+    nargs = call_args:named_child_count() + 1
+  elseif count == 1 or count == 2 then
+    local atom = node:named_child(0)
+    if atom:type() ~= 'atom' then
+      return nil
+    end
+    local call_args
+    if count == 2 then
+      call_args = node:named_child(1)
+      if call_args:type() ~= 'arguments' then
+        return nil
+      end
+    end
+    local name_node = atom:named_child(0)
+    if not name_node or name_node:type() ~= 'name' then
+      return nil
+    end
+    local qid = name_node:named_child(0)
+    if not qid or qid:type() ~= 'qidentifier' then
+      return nil
+    end
+    func_name = vim.treesitter.get_node_text(qid, bufnr)
+    nargs = call_args and call_args:named_child_count() or 0
+  else
+    return nil
+  end
+
+  if vim.treesitter.get_node_text(node, bufnr):sub(-1) ~= ')' then
+    return nil
+  end
+  if func_name:find('%.') then
+    return nil
+  end
+
+  local row, col = node:range()
+  return { name = func_name, nargs = nargs, row = row, col = col }
+end
+
+---Find the innermost call enclosing a 0-indexed position.
+---@param bufnr number
+---@param line number 0-indexed line
+---@param col number 0-indexed column
+---@return table? call {name=string, nargs=number, row=number, col=number}
+function M.find_call_at(bufnr, line, col)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+
+  local has_parser, parser = pcall(vim.treesitter.get_parser, bufnr, 'koka')
+  if not has_parser or not parser then
+    return nil
+  end
+
+  local tree = parser:parse()[1]
+  if not tree then
+    return nil
+  end
+
+  local node = vim.treesitter.get_node { bufnr = bufnr, pos = { line, col } }
+  while node do
+    local t = node:type()
+    if t == 'opexpr' or t == 'ntlexpr' then
+      local r = M._call_name_arity(node, bufnr)
+      if r then
+        return r
+      end
+    end
+    node = node:parent()
+  end
+
+  return nil
+end
+
+-- Node types that represent a value expression (Koka grammar).
+local value_node_types = {
+  atom = true,
+  name = true,
+  id = true,
+  int = true,
+  float = true,
+  string = true,
+  char = true,
+  bool = true,
+  unit = true,
+}
+
+---Find the expression (call, dot chain, or atom) at a 0-indexed position.
+---Prefers the innermost enclosing call or chain, else the atom or name.
+---@param bufnr number
+---@param line number 0-indexed line
+---@param col number 0-indexed column
+---@return table? expr {text=string, srow=number, scol=number, erow=number, ecol=number}
+function M.find_expr_at(bufnr, line, col)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+
+  local has_parser, parser = pcall(vim.treesitter.get_parser, bufnr, 'koka')
+  if not has_parser or not parser then
+    return nil
+  end
+
+  local tree = parser:parse()[1]
+  if not tree then
+    return nil
+  end
+
+  local node = vim.treesitter.get_node { bufnr = bufnr, pos = { line, col } }
+  local call, atom
+  local n = node
+  while n do
+    local t = n:type()
+    if (t == 'opexpr' or t == 'ntlexpr') and not call then
+      call = n
+    end
+    if not atom and value_node_types[t] then
+      atom = n
+    end
+    n = n:parent()
+  end
+
+  local chosen = call or atom
+  if not chosen and node and node:type() == 'block' then
+    -- Standalone expression statement: the cursor resolves to the enclosing
+    -- block, so descend to its first statement.
+    chosen = node:named_child(0)
+  end
+  if not chosen then
+    return nil
+  end
+
+  local srow, scol, erow, ecol = chosen:range()
+  return {
+    text = vim.treesitter.get_node_text(chosen, bufnr),
+    srow = srow,
+    scol = scol,
+    erow = erow,
+    ecol = ecol,
+  }
 end
 
 return M

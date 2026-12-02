@@ -105,6 +105,19 @@ When LSP is active, codelens appear above runnable functions showing
 > **Note**: Codelens may be clickable in some Neovim configurations, but the
 > recommended way to run functions is using `:Koka run` command.
 
+### Indentation
+
+`indentexpr` is installed for every Koka buffer, so `<CR>`, `o` and `==`
+indent by block structure (`{`, `}`, `match` arms, trailing operators) using
+the TreeSitter parse tree when the parser is available, and the previous
+line's indentation otherwise. `shiftwidth`, `expandtab` and `tabstop` are
+respected; `smartindent` and `cindent` are turned off for Koka buffers
+because they fight the expression.
+
+The plugin installs this from its own `FileType` autocommand, so it wins over
+an `indentexpr` set by other plugins from the user config (nvim-treesitter's
+koka query aborts inside its own indent module and yields column 0).
+
 ## Project Configuration
 
 Create a `koka.json` or `.koka.json` file in your project root:
@@ -187,14 +200,22 @@ Supported targets: `c`, `c32`, `c64`, `c64c`, `js`, `jsnode`, `jsweb`,
 
 ### LSP Configuration
 
-The plugin automatically starts the Koka LSP server. For manual configuration:
+The plugin starts the Koka language server automatically for each `.kk`
+buffer, so no `lspconfig` setup is required. To pass extra settings to the
+client, set `vim.lsp.config.koka`; the plugin merges it over its defaults:
 
 ```lua
--- In your LSP configuration
-require'lspconfig'.koka.setup{
-  -- LSP server will be managed by koka.nvim
-  autostart = false,
+-- Optional: extra client config, merged over the plugin defaults
+vim.lsp.config.koka = {
+  settings = {},
 }
+```
+
+To stop the plugin from auto-starting the server, disable auto-attach and
+start it manually with `:Koka lsp start`:
+
+```lua
+vim.g.koka = { lsp = { auto_attach = false } }
 ```
 
 ### Inlay Hints
@@ -245,6 +266,7 @@ koka.nvim/
 │   ├── project.lua             # Project detection and config parsing
 │   ├── treesitter.lua          # TreeSitter detection and queries
 │   ├── debugger.lua            # Code execution via LSP and koka -e
+│   ├── indent.lua              # indentexpr for Koka buffers
 │   ├── commands/
 │   │   ├── init.lua            # General commands setup
 │   │   ├── codelens.lua        # Code execution and codelens
@@ -260,8 +282,7 @@ koka.nvim/
 └── queries/koka/               # TreeSitter queries
     ├── highlights.scm
     ├── indents.scm
-    ├── injections.scm
-    └── locals.scm
+    └── injections.scm
 ```
 
 ## Development
