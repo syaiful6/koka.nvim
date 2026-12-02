@@ -5,22 +5,24 @@
 
 local M = {}
 local koka_cmd = require('koka.koka_cmd')
+local koka_ui = require('koka.ui')
+local koka_run = require('koka.run')
+local treesitter = require('koka.treesitter')
+local ns_id = vim.api.nvim_create_namespace('koka_codelens')
 
----Find runnable functions in buffer using TreeSitter
----@param bufnr number
----@return table[] runnables Array of {line, col, name, type}
-local function find_runnables(bufnr)
-  local treesitter = require('koka.treesitter')
-  return treesitter.find_runnables(bufnr)
+---Build the lens label for a runnable.
+---@param runnable table
+---@return string
+local function lens_text(runnable)
+  return string.format('▶ %s', runnable.name)
 end
-
 ---Create code lens for runnable function
 ---@param runnable table
 ---@param bufnr number
 ---@return table codelens
 local function create_codelens(runnable, bufnr)
   local bufname = vim.api.nvim_buf_get_name(bufnr)
-  local text = string.format('▶ %s', runnable.name)
+  local text = lens_text(runnable)
 
   return {
     range = {
@@ -49,7 +51,7 @@ end
 ---@param bufnr number
 ---@return table[] codelenses
 function M.get_codelenses(bufnr)
-  local runnables = find_runnables(bufnr)
+  local runnables = treesitter.find_runnables(bufnr)
   local codelenses = {}
 
   for _, runnable in ipairs(runnables) do
@@ -110,18 +112,7 @@ function M._handle_run_command_fallback(action_type, file_path, func_name)
 
     local title = string.format('Koka %s: %s', action_type, func_name)
 
-    -- Run in terminal using jobstart with argv list (handles spaces)
-    vim.fn.jobstart(cmd, {
-      cwd = cwd,
-      term = true,
-      on_exit = function(_, exit_code)
-        if exit_code == 0 then
-          vim.notify(string.format('✓ %s completed successfully', title), vim.log.levels.INFO)
-        else
-          vim.notify(string.format('✗ %s failed with exit code %d', title, exit_code), vim.log.levels.ERROR)
-        end
-      end,
-    })
+    koka_run.run_term(cmd, cwd, title)
   end)
 end
 
@@ -145,10 +136,8 @@ function M.setup()
     pattern = '*.kk',
     callback = function(args)
       local bufnr = args.buf
-      local clients = lsp_helpers.get_active_lsp_clients(bufnr)
-      if #clients > 0 then
+      if lsp_helpers.has_client(bufnr) then
         -- Clear fallback virtual text lenses when LSP is active
-        local ns_id = vim.api.nvim_create_namespace('koka_codelens')
         vim.api.nvim_buf_clear_namespace(bufnr, ns_id, 0, -1)
         vim.lsp.codelens.enable(true, { bufnr = bufnr })
       else
@@ -162,17 +151,12 @@ end
 ---Display custom code lenses using virtual text (fallback when no LSP)
 ---@param bufnr number
 function M.display_custom_codelenses(bufnr)
-  local ns_id = vim.api.nvim_create_namespace('koka_codelens')
   vim.api.nvim_buf_clear_namespace(bufnr, ns_id, 0, -1)
 
-  local runnables = find_runnables(bufnr)
+  local runnables = treesitter.find_runnables(bufnr)
   for _, runnable in ipairs(runnables) do
-    local text = string.format('▶ %s', runnable.name)
-    vim.api.nvim_buf_set_extmark(bufnr, ns_id, runnable.line, runnable.col, {
-      virt_text = { { text, 'Comment' } },
-      virt_text_pos = 'eol',
-      hl_mode = 'combine',
-    })
+    local text = lens_text(runnable)
+    koka_ui.virt_text(bufnr, ns_id, runnable.line, runnable.col, text, 'Comment')
   end
 end
 
@@ -182,7 +166,7 @@ function M.run_at_cursor()
   local cursor = vim.api.nvim_win_get_cursor(0)
   local line_nr = cursor[1] - 1 -- Convert to 0-indexed
 
-  local runnables = find_runnables(bufnr)
+  local runnables = treesitter.find_runnables(bufnr)
   for _, runnable in ipairs(runnables) do
     if runnable.line == line_nr then
       local bufname = vim.api.nvim_buf_get_name(bufnr)
@@ -191,7 +175,7 @@ function M.run_at_cursor()
     end
   end
 
-  vim.notify('No runnable function found at cursor', vim.log.levels.WARN)
+  koka_ui.notify('No runnable function found at cursor', vim.log.levels.WARN)
 end
 
 return M

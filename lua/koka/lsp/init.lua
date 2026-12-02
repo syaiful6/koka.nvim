@@ -7,6 +7,8 @@ local config = require('koka.config.internal')
 local project = require('koka.project')
 local lsp_helpers = require('koka.lsp.helpers')
 
+local koka_ui = require('koka.ui')
+
 local M = {}
 
 ---@class koka.lsp.StartConfig: koka.lsp.ClientConfig
@@ -63,9 +65,9 @@ M.start = function(bufnr)
     -- Start new LSP client
     local client_id = vim.lsp.start(lsp_start_config, { bufnr = bufnr })
     if not client_id then
-      vim.notify(
+      koka_ui.notify(
         [[
-[koka.nvim] Failed to start Koka LSP server.
+Failed to start Koka LSP server.
         ]],
         vim.log.levels.ERROR
       )
@@ -133,8 +135,7 @@ end
 ---@return boolean is_running true if LSP client is running
 M.get_status = function(bufnr)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
-  local clients = lsp_helpers.get_active_lsp_clients(bufnr)
-  return #clients > 0
+  return lsp_helpers.has_client(bufnr)
 end
 
 return M

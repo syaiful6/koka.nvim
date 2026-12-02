@@ -215,6 +215,48 @@ describe('koka.treesitter inlay helpers', function()
       end
       assert.is_true(found)
     end)
+
+    it('finds a UCFM dot chain with a call head', function()
+      local bufnr = vim.api.nvim_create_buf(false, true)
+      local lines = {
+        'fun add(a: int, b: int): int { a + b }',
+        'fun main() {',
+        '  add(33, 34).repeat("why ")',
+        '}',
+      }
+      vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+
+      local calls = treesitter.find_total_calls(bufnr)
+
+      local found = false
+      for _, call in ipairs(calls) do
+        if call.expr == 'add(33, 34).repeat("why ")' then
+          found = true
+        end
+      end
+      assert.is_true(found)
+    end)
+
+    it('finds a UCFM dot chain with a no-arg call head', function()
+      local bufnr = vim.api.nvim_create_buf(false, true)
+      local lines = {
+        'fun foo(): int { 1 }',
+        'fun main() {',
+        '  foo().println',
+        '}',
+      }
+      vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+
+      local calls = treesitter.find_total_calls(bufnr)
+
+      local found = false
+      for _, call in ipairs(calls) do
+        if call.expr == 'foo().println' then
+          found = true
+        end
+      end
+      assert.is_true(found)
+    end)
   end)
 end)
 
@@ -250,7 +292,7 @@ describe('koka.debugger eval_total', function()
     mock_fn('delete', function() end)
     mock_fn('jobstart', function(cmd, opts)
       captured_cmd = cmd
-      opts.on_stdout(1, { 'load    : std/core', 'parse   : main.kk', 'check   : main', '3' })
+      opts.on_stdout(1, { 'load    : std/core', 'parse   : main.kk', 'check   : main', '@@KI1@@', '3' })
       opts.on_exit(1, 0)
       return 1
     end)

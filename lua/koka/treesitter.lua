@@ -3,6 +3,8 @@
 ---TreeSitter utilities for Koka
 ---@brief ]]
 
+local koka_ui = require('koka.ui')
+
 local M = {}
 
 ---Check if TreeSitter is available
@@ -23,7 +25,7 @@ end
 ---@return boolean success
 function M.install_parser()
   if not M.is_available() then
-    vim.notify('[koka.nvim] nvim-treesitter is required for TreeSitter support', vim.log.levels.DEBUG)
+    koka_ui.notify('nvim-treesitter is required for TreeSitter support', vim.log.levels.DEBUG)
     return false
   end
 
@@ -464,8 +466,10 @@ function M._try_ucfm(node, bufnr)
     return nil
   end
 
-  local atom = node:named_child(0)
-  if atom:type() ~= 'atom' then
+  local head = node:named_child(0)
+  local ht = head:type()
+  -- The head is an atom (literal) or a static call like add(1, 2).
+  if ht ~= 'atom' and ht ~= 'opexpr' and ht ~= 'ntlexpr' then
     return nil
   end
 
@@ -491,7 +495,18 @@ function M._try_ucfm(node, bufnr)
     end
   end
 
-  if not is_static(atom, bufnr) then
+  -- The head is static if it is a literal, or a call head. A call head is a
+  -- name followed by '(' in the chain text. This covers add(1, 2) and foo().
+  -- The arguments are checked static above.
+  local head_ok = is_static(head, bufnr)
+  if not head_ok and head:type() == 'atom' then
+    local head_text = vim.treesitter.get_node_text(head, bufnr)
+    local rest = text:sub(#head_text + 1)
+    if rest:match('^%s*%(') then
+      head_ok = true
+    end
+  end
+  if not head_ok then
     return nil
   end
 

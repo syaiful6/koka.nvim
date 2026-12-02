@@ -7,6 +7,7 @@ local config = require('koka.config.internal')
 local treesitter = require('koka.treesitter')
 local debugger = require('koka.debugger')
 local project = require('koka.project')
+local koka_ui = require('koka.ui')
 
 local M = {}
 
@@ -38,13 +39,7 @@ end
 ---@param call table A call from find_total_calls
 ---@param text string The evaluated result
 function M.render_one(bufnr, call, text)
-  if not vim.api.nvim_buf_is_valid(bufnr) then
-    return
-  end
-  pcall(vim.api.nvim_buf_set_extmark, bufnr, ns, call.line, call.col, {
-    virt_text = { { ' = ' .. text, 'KokaInlayHint' } },
-    virt_text_pos = 'eol',
-  })
+  koka_ui.virt_text(bufnr, ns, call.line, call.col, ' = ' .. text, 'KokaInlayHint')
 end
 
 ---Draw one hint that shows the effect row. No run.
@@ -52,13 +47,7 @@ end
 ---@param call table A call from find_total_calls
 ---@param effect string The effect row
 function M.render_effect(bufnr, call, effect)
-  if not vim.api.nvim_buf_is_valid(bufnr) then
-    return
-  end
-  pcall(vim.api.nvim_buf_set_extmark, bufnr, ns, call.line, call.col, {
-    virt_text = { { ' : ' .. effect, 'KokaInlayHint' } },
-    virt_text_pos = 'eol',
-  })
+  koka_ui.virt_text(bufnr, ns, call.line, call.col, ' : ' .. effect, 'KokaInlayHint')
 end
 
 ---Find static calls and show a hint for each result.
@@ -110,13 +99,17 @@ function M.refresh(bufnr, manual)
         M.render_effect(bufnr, call, effects[call.func_name])
       end
     end
+    local skipped = #calls - shown
+    if skipped > 0 and manual then
+      koka_ui.notify(string.format('showing %d of %d calls (limit %d)', shown, #calls, max), vim.log.levels.WARN)
+    end
 
     local pending = #to_eval
     if manual then
       if pending == 0 then
-        vim.notify('koka.nvim: inlay hints up to date', vim.log.levels.INFO)
+        koka_ui.notify('inlay hints up to date', vim.log.levels.INFO)
       else
-        vim.notify(string.format('koka.nvim: evaluating %d call(s)...', pending), vim.log.levels.INFO)
+        koka_ui.notify(string.format('evaluating %d call(s)...', pending), vim.log.levels.INFO)
       end
     end
     if pending == 0 then
@@ -134,10 +127,10 @@ function M.refresh(bufnr, manual)
         end
       end
       if err and manual then
-        vim.notify('koka.nvim: ' .. err, vim.log.levels.ERROR)
+        koka_ui.notify(err, vim.log.levels.ERROR)
       end
       if manual then
-        vim.notify('koka.nvim: inlay hints updated', vim.log.levels.INFO)
+        koka_ui.notify('inlay hints updated', vim.log.levels.INFO)
       end
     end, 20000)
   end
@@ -145,6 +138,9 @@ function M.refresh(bufnr, manual)
   if s.sigs then
     run_total(s.sigs.total, s.sigs.effects)
     return
+  end
+  if manual then
+    koka_ui.notify('first run may take longer than later ones, please wait', vim.log.levels.INFO)
   end
 
   -- Phase 1: get signatures. The wrapper has no calls, so nothing runs.
@@ -154,7 +150,7 @@ function M.refresh(bufnr, manual)
     end
     if err then
       if manual then
-        vim.notify('koka.nvim: ' .. err, vim.log.levels.ERROR)
+        koka_ui.notify(err, vim.log.levels.ERROR)
       end
       return
     end
@@ -209,7 +205,7 @@ function M.toggle()
   local bufnr = vim.api.nvim_get_current_buf()
   if config.inlay.enabled then
     M.refresh(bufnr, true)
-    vim.notify('koka.nvim: inlay hints enabled', vim.log.levels.INFO)
+    koka_ui.notify('inlay hints enabled', vim.log.levels.INFO)
   else
     -- Bump the generation and stop the timer. An in-flight callback is dropped.
     local s = state[bufnr]
@@ -224,8 +220,14 @@ function M.toggle()
       end
     end
     M.clear(bufnr)
-    vim.notify('koka.nvim: inlay hints disabled', vim.log.levels.INFO)
+    koka_ui.notify('inlay hints disabled', vim.log.levels.INFO)
   end
+end
+
+---Return whether inlay hints are currently enabled.
+---@return boolean
+function M.is_enabled()
+  return config.inlay.enabled == true
 end
 
 ---Set the highlight group, the autocommands, and the buffer cleanup.
@@ -245,6 +247,16 @@ function M.setup()
     end,
   })
 
+  vim.api.nvim_create_autocmd('BufWritePost', {
+    group = group,
+    pattern = '*.kk',
+    callback = function(args)
+      if not config.inlay.enabled or not config.inlay.on_write then
+        return
+      end
+      M.schedule_refresh(args.buf)
+    end,
+  })
   vim.api.nvim_create_autocmd('BufDelete', {
     group = group,
     pattern = '*.kk',
